@@ -1,0 +1,313 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* NoScatter v1.0.0: Standalone bare ESP32-S3 receive-only 100 Hz (10.24 s,
+ * 1,024-frame) wideband dual-port micro-Doppler & FB-ESPRIT/RELAX tomograph. */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_heap_caps.h"
+#include "esp_sdr/esp_sdr.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "noscatter.h"
+#include "nvs_flash.h"
+#include "sdr_os.h"
+
+#define NS_FRAME_CYC     2400000ULL
+#define NS_SPAN_LEAD_US  50U
+#define NS_BURST_LEAD_US 22U
+#define NS_WAIT_US       6000U
+#define NS_JSON_SZ       8192U
+
+static const uint32_t g_bands[4] = { 2120000U, 1937500U, 2605000U, 2650000U };
+
+typedef struct {
+	noscatter_ws_t *ws;
+	uint32_t       *span_words;
+	int16_t        *span_iq40;
+	char           *json;
+} app_ctx_t;
+
+static void *psram_calloc(size_t n, size_t sz)
+{
+	void *p = heap_caps_calloc(n, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!p) p = heap_caps_calloc(n, sz, MALLOC_CAP_8BIT);
+	return p;
+}
+
+static bool burst_stats(enum esp_sdr_rate rate, int *max_abs_out, float *rms_out)
+{
+	struct esp_sdr_rx_burst b = { 0 };
+	if (esp_sdr_rx_capture_at(rate, 2048U, &b, 0ULL, 0U, NULL) != 0 ||
+	    !b.words || b.count < 256U) return false;
+	float si = 0.0f, sq = 0.0f, s2 = 0.0f;
+	int max_abs = 0;
+	for (size_t k = 0U; k < b.count; k++) {
+		const int ii = (int)esp_sdr_rx_i(b.words[k]);
+		const int qq = (int)esp_sdr_rx_q(b.words[k]);
+		const int ai = (ii < 0) ? -ii : ii, aq = (qq < 0) ? -qq : qq;
+		if (ai > max_abs) max_abs = ai;
+		if (aq > max_abs) max_abs = aq;
+		si += (float)ii; sq += (float)qq; s2 += (float)(ii * ii + qq * qq);
+	}
+	const float cnt = (float)b.count;
+	const float var = (s2 / cnt) - ((si / cnt) * (si / cnt) + (sq / cnt) * (sq / cnt));
+	*max_abs_out = max_abs;
+	*rms_out = (var > 0.0f) ? sqrtf(var) : 0.0f;
+	return true;
+}
+
+static int lock_gain(uint32_t f_khz, int lpf, enum esp_sdr_rate rate)
+{
+	static const int gains[7] = { 52, 48, 44, 40, 36, 32, 28 };
+	(void)esp_sdr_rx_set_lpf(lpf);
+	(void)esp_sdr_set_freq_khz(f_khz);
+	for (int i = 0; i < 7; i++) {
+		if (esp_sdr_rx_set_gain(gains[i]) != 0) continue;
+		int ok_b = 0, good_b = 0;
+		for (int n = 0; n < 3; n++) {
+			int max_abs = 0;
+			float rms = 0.0f;
+			if (!burst_stats(rate, &max_abs, &rms)) continue;
+			ok_b++;
+			if (max_abs < 200 && rms <= 32.0f) good_b++;
+		}
+		if (ok_b >= 2 && good_b >= 2) return gains[i];
+	}
+	(void)esp_sdr_rx_set_gain(28);
+	return 28;
+}
+
+static int capture_span(enum esp_sdr_rate rate, uint64_t at_cyc, uint32_t max_wait_us,
+			uint32_t *words_out, uint64_t *t0_out)
+{
+	struct esp_sdr_rx_span sp = { 0 };
+	if (esp_sdr_rx_capture_span_at(rate, ESP_SDR_RX_SPAN_MAX, at_cyc,
+				       max_wait_us, NULL, NULL, &sp) != 0) return -1;
+	if (sp.count < ESP_SDR_RX_SPAN_MAX) return -1;
+	esp_sdr_rx_span_copy(&sp, 0U, ESP_SDR_RX_SPAN_MAX, words_out);
+	if (t0_out) *t0_out = sp.t0;
+	return 0;
+}
+
+static uint64_t advance_cyc(uint64_t base, uint64_t period, uint64_t lead_cyc)
+{
+	const uint64_t now = sdr_cycles64() + lead_cyc;
+	if (base >= now || period == 0ULL) return base;
+	return base + ((now - base + period - 1ULL) / period) * period;
+}
+
+static void wait_until_near(uint64_t cap_at)
+{
+	for (int w = 0; w < 30; w++) {
+		const int64_t rem = (int64_t)(cap_at - sdr_cycles64());
+		if (rem <= 720000LL) return;
+		int64_t ms = (rem - 480000LL) / 240000LL;
+		if (ms < 1LL) ms = 1LL;
+		if (ms > 10LL) ms = 10LL;
+		vTaskDelay(pdMS_TO_TICKS((uint32_t)ms));
+	}
+}
+
+static bool try_mib_confirm(app_ctx_t *ctx, int32_t ppb, novsa_cell_t *cell, uint64_t *sf0_io)
+{
+	const uint64_t fcyc = (uint64_t)((int64_t)NS_FRAME_CYC * (1000000000LL + ppb) / 1000000000LL);
+	for (int m = 0; m < 4 && !cell->mib_ok; m++) {
+		const uint64_t target = advance_cyc(*sf0_io, fcyc, 480000ULL);
+		wait_until_near(target - 12000ULL);
+		uint64_t mt0 = 0ULL;
+		if (capture_span(ESP_SDR_RATE_16MSPS, target - 12000ULL, NS_WAIT_US, ctx->span_words, &mt0) == 0) {
+			const double sf0_pos = (double)((int64_t)target - (int64_t)mt0) / 15.0;
+			if (novsa_decode_mib_16m(ctx->span_words, (int)ESP_SDR_RX_SPAN_MAX,
+						 &ctx->ws->lte_ws, cell, sf0_pos) == 0) {
+				*sf0_io = target;
+				return true;
+			}
+		}
+	}
+	return cell->mib_ok;
+}
+
+static bool lock_lte(app_ctx_t *ctx, uint32_t f_khz, novsa_cell_t *cell_out,
+		     uint64_t *sf0_cyc_out, int32_t *ppb_out)
+{
+	(void)esp_sdr_set_freq_corr_ppb(0);
+	const int gain = lock_gain(f_khz, ESP_SDR_RX_LPF_AUTO, ESP_SDR_RATE_16MSPS);
+	float max_pss = 0.0f;
+	for (int t = 0; t < 16; t++) {
+		uint64_t t0 = 0ULL;
+		if (capture_span(ESP_SDR_RATE_16MSPS, 0ULL, 0U, ctx->span_words, &t0) != 0) continue;
+		if (novsa_sync_16m(ctx->span_words, (int)ESP_SDR_RX_SPAN_MAX,
+				   &ctx->ws->lte_ws, cell_out) != 0) {
+			if (cell_out->pss_metric > max_pss) max_pss = cell_out->pss_metric;
+			vTaskDelay(pdMS_TO_TICKS(2));
+			continue;
+		}
+		int64_t sf_off = llround(cell_out->sf_start_16m * 15.0);
+		if (cell_out->sf_idx == 5) sf_off += 1200000LL;
+		uint64_t sf0_cyc = (uint64_t)((int64_t)t0 + sf_off);
+		const int32_t ppb = -(int32_t)lroundf(cell_out->cfo_hz * 1e6f / (float)f_khz);
+		(void)esp_sdr_set_freq_corr_ppb(ppb);
+		(void)esp_sdr_set_freq_khz(f_khz);
+		vTaskDelay(pdMS_TO_TICKS(2));
+		cell_out->cfo_hz = -(float)esp_sdr_get_lo_residual_hz();
+		if (try_mib_confirm(ctx, ppb, cell_out, &sf0_cyc)) {
+			sdr_console_printf("[NOSCATTER] LOCK f=%lu g=%d pci=%d nprb=%d ports=%d tdd=%d ppb=%ld\n",
+					   (unsigned long)f_khz, gain, cell_out->pci, cell_out->nprb,
+					   cell_out->ports, cell_out->tdd ? 1 : 0, (long)ppb);
+			*sf0_cyc_out = sf0_cyc; *ppb_out = ppb;
+			return true;
+		}
+		(void)esp_sdr_set_freq_corr_ppb(0);
+		(void)esp_sdr_set_freq_khz(f_khz);
+	}
+	sdr_console_printf("[NOSCATTER] NO_LOCK f=%lu g=%d max_pss=%.3f\n",
+			   (unsigned long)f_khz, gain, (double)max_pss);
+	return false;
+}
+
+static bool prelock_band(app_ctx_t *ctx, uint32_t f_khz, const novsa_cell_t *cell,
+			 uint64_t *sf0_io, uint64_t fcyc, float *cfo_out, int *gain_out)
+{
+	int gain = lock_gain(f_khz, 12, ESP_SDR_RATE_40MSPS);
+	vTaskDelay(pdMS_TO_TICKS(8));
+	const uint64_t lead_cyc = (uint64_t)NS_SPAN_LEAD_US * 240ULL;
+	for (int try_i = 0; try_i < 4; try_i++) {
+		const uint64_t target = advance_cyc(*sf0_io, fcyc, 720000ULL);
+		wait_until_near(target - lead_cyc);
+		uint64_t t0 = 0ULL;
+		if (capture_span(ESP_SDR_RATE_40MSPS, target - lead_cyc, NS_WAIT_US, ctx->span_words, &t0) != 0) continue;
+		const double lead_40m = (double)((int64_t)target - (int64_t)t0) / 6.0;
+		novsa_unpack_words(ctx->span_words, (int)ESP_SDR_RX_SPAN_MAX, ctx->span_iq40);
+		novsa_cell_t adj = *cell; adj.cfo_hz = -(float)esp_sdr_get_lo_residual_hz();
+		double sym0 = 0.0; float cfo = 0.0f, sinr = 0.0f;
+		if (noscatter_prelock_40m(ctx->ws, ctx->span_iq40, (int)ESP_SDR_RX_SPAN_MAX,
+					  &adj, lead_40m, &sym0, &cfo, &sinr) == 0) {
+			*sf0_io = (uint64_t)((int64_t)t0 + llround(sym0 * 6.0));
+			*cfo_out = cfo; *gain_out = gain;
+			sdr_console_printf("[NOSCATTER] PRELOCK f=%lu g=%d sinr=%.2f cfo=%.1f\n",
+					   (unsigned long)f_khz, gain, (double)sinr, (double)cfo);
+			return true;
+		}
+		if (try_i == 1) { gain = lock_gain(f_khz, 12, ESP_SDR_RATE_40MSPS); vTaskDelay(pdMS_TO_TICKS(8)); }
+	}
+	*gain_out = gain;
+	return false;
+}
+
+static bool run_band(app_ctx_t *ctx, uint32_t f_khz)
+{
+	novsa_cell_t cell; uint64_t sf0_cyc = 0ULL; int32_t ppb = 0;
+	if (!lock_lte(ctx, f_khz, &cell, &sf0_cyc, &ppb)) return false;
+	const uint64_t fcyc = (uint64_t)((int64_t)NS_FRAME_CYC * (1000000000LL + ppb) / 1000000000LL);
+	float cfo = 0.0f; int gain = 0;
+	if (!prelock_band(ctx, f_khz, &cell, &sf0_cyc, fcyc, &cfo, &gain)) {
+		sdr_console_printf("[NOSCATTER] PRELOCK_FAIL f=%lu\n", (unsigned long)f_khz);
+		return false;
+	}
+	noscatter_band_reset(ctx->ws);
+	const uint64_t lead_cyc = (uint64_t)NS_BURST_LEAD_US * 240ULL;
+	const uint64_t start_sf0 = advance_cyc(sf0_cyc, fcyc, 960000ULL);
+	uint64_t t_rec0 = 0ULL, t_rec1 = 0ULL;
+	int n_cap = 0, n_ok = 0;
+	double track_off = 0.0, dsp_sum = 0.0;
+	float dsp_max = 0.0f;
+	for (int k = 0; k < NOSCATTER_N_FRAMES; k++) {
+		const uint64_t target = start_sf0 + (uint64_t)k * fcyc;
+		const uint64_t cap_at = target - lead_cyc;
+		if (cap_at <= sdr_cycles64() + 18000ULL) { vTaskDelay(pdMS_TO_TICKS(1)); continue; }
+		wait_until_near(cap_at);
+		struct esp_sdr_rx_burst b = { 0 };
+		uint64_t t0 = 0ULL;
+		if (esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, NOSCATTER_BURST_LEN, &b,
+					  cap_at, NS_WAIT_US, &t0) != 0 ||
+		    !b.words || b.count < NOSCATTER_BURST_LEN) continue;
+		if (n_cap == 0) t_rec0 = t0;
+		t_rec1 = t0; n_cap++;
+		novsa_unpack_words(b.words, NOSCATTER_BURST_LEN, ctx->span_iq40);
+		double lead_40m = (double)((int64_t)target - (int64_t)t0) / 6.0 + track_off;
+		double nudge = 0.0;
+		const uint64_t d0 = sdr_cycles64();
+		const int rc = noscatter_ingest_stream_frame(ctx->ws, k, ctx->span_iq40,
+							     NOSCATTER_BURST_LEN, &cell,
+							     lead_40m, cfo, &nudge);
+		const float dms = (float)((double)(sdr_cycles64() - d0) / 240000.0);
+		if (dms > dsp_max) dsp_max = dms;
+		dsp_sum += (double)dms;
+		if (rc == 0) {
+			n_ok++;
+			if (nudge > 40.0) nudge = 40.0;
+			if (nudge < -40.0) nudge = -40.0;
+			track_off += 0.25 * nudge;
+			if (track_off > 300.0) track_off = 300.0;
+			if (track_off < -300.0) track_off = -300.0;
+		}
+	}
+	vTaskDelay(pdMS_TO_TICKS(2));
+	noscatter_band_res_t res;
+	memset(&res, 0, sizeof(res));
+	res.carrier_khz = f_khz; res.pci = cell.pci; res.nprb = cell.nprb;
+	res.ports = (cell.ports >= 2) ? 2 : 1; res.tdd = cell.tdd;
+	res.n_frames = NOSCATTER_N_FRAMES;
+	const uint64_t ta0 = sdr_cycles64();
+	if (noscatter_align_frames(ctx->ws, &cell, NOSCATTER_N_FRAMES, &res) != 0) {
+		sdr_console_printf("[NOSCATTER] ANALYZE_FAIL f=%lu cap=%d ok=%d\n",
+				   (unsigned long)f_khz, n_cap, n_ok);
+		return false;
+	}
+	const float al_ms = (float)((double)(sdr_cycles64() - ta0) / 240000.0);
+	vTaskDelay(pdMS_TO_TICKS(2));
+	const uint64_t ts0 = sdr_cycles64();
+	noscatter_run_sr(ctx->ws, &cell, &res.sr);
+	const float sr_ms = (float)((double)(sdr_cycles64() - ts0) / 240000.0);
+	vTaskDelay(pdMS_TO_TICKS(2));
+	const uint64_t td0 = sdr_cycles64();
+	noscatter_run_dd(ctx->ws, &cell, NOSCATTER_N_FRAMES, 0.010, &res);
+	const float dd_ms = (float)((double)(sdr_cycles64() - td0) / 240000.0);
+	vTaskDelay(pdMS_TO_TICKS(2));
+	res.ok = true;
+	res.gain = gain; res.corr_ppb = ppb;
+	res.cap_ms = (n_cap > 1) ? (float)((double)(t_rec1 - t_rec0) / 240000.0) : 0.0f;
+	res.dsp_ms_avg = (n_cap > 0) ? (float)(dsp_sum / (double)n_cap) : 0.0f;
+	res.dsp_ms_max = dsp_max;
+	sdr_console_printf("[NOSCATTER] STAGE f=%lu cap=%d ok=%d dsp=%.2f/%.2fms align=%.1fms sr=%.1fms dd=%.1fms\n",
+			   (unsigned long)f_khz, n_cap, n_ok, (double)res.dsp_ms_avg,
+			   (double)res.dsp_ms_max, (double)al_ms, (double)sr_ms, (double)dd_ms);
+	if (noscatter_format_band_json(&res, ctx->json, (int)NS_JSON_SZ) >= 0) {
+		sdr_console_printf("NOSCATTER_BAND_JSON=%s\n", ctx->json);
+	}
+	return true;
+}
+
+void app_main(void)
+{
+	const esp_err_t ne = nvs_flash_init();
+	if (ne == ESP_ERR_NVS_NO_FREE_PAGES || ne == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+		(void)nvs_flash_erase(); (void)nvs_flash_init();
+	}
+	sdr_os_init();
+	if (esp_sdr_init() != 0) {
+		sdr_console_printf("[NOSCATTER] esp_sdr_init failed\n");
+		return;
+	}
+	app_ctx_t ctx = { 0 };
+	ctx.ws = (noscatter_ws_t *)psram_calloc(1U, sizeof(*ctx.ws));
+	ctx.span_words = (uint32_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX, sizeof(uint32_t));
+	ctx.span_iq40 = (int16_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX * 2U, sizeof(int16_t));
+	ctx.json = (char *)psram_calloc(NS_JSON_SZ, sizeof(char));
+	if (!ctx.ws || !ctx.span_words || !ctx.span_iq40 || !ctx.json) {
+		sdr_console_printf("[NOSCATTER] OOM\n");
+		return;
+	}
+	noscatter_ws_init(ctx.ws);
+	sdr_console_printf("[NOSCATTER] v%s receive-only 100 Hz 1024-frame sounder/tomograph ready\n",
+			   NOSCATTER_VERSION);
+	for (int i = 0; i < 4; i++) {
+		(void)run_band(&ctx, g_bands[i]);
+		vTaskDelay(pdMS_TO_TICKS(50));
+	}
+	sdr_console_printf("[NOSCATTER] DONE\n");
+	free(ctx.ws); free(ctx.span_words); free(ctx.span_iq40); free(ctx.json);
+}

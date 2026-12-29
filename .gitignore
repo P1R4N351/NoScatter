@@ -1,0 +1,10 @@
+.DS_Store
+*.o
+*.dSYM/
+__pycache__/
+noscatter_verify
+noscatter_verify_asan
+firmware/build/
+firmware/build-*/
+firmware/sdkconfig
+firmware/sdkconfig.old
