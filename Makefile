@@ -41,3 +41,9 @@ check: p10 nm test asan
 clean:
 	rm -f noscatter_verify noscatter_verify_asan $(CORE_OBJS)
 	rm -rf noscatter_verify_asan.dSYM tests/__pycache__
+
+.PHONY: tx_test
+tx_test:
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -fsanitize=address,undefined -Iinclude src/softsim_gate.c src/noscatter_ta_baseline.c tests/test_tx_variant.c -lm -o /tmp/NoScatter_tx_test
+	/tmp/NoScatter_tx_test
+	rm -f /tmp/NoScatter_tx_test
