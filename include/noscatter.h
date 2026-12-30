@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define NOSCATTER_RX_ONLY     1
-#define NOSCATTER_VERSION     "1.0.0"
+#define NOSCATTER_VERSION     "1.0.1"
 #define NOSCATTER_N_FRAMES    1024
 #define NOSCATTER_MAX_CRS     (2 * NOVSA_MAX_PRB)
 #define NOSCATTER_BURST_LEN   4608

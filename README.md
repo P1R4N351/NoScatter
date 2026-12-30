@@ -103,3 +103,24 @@ cd firmware && idf.py set-target esp32s3 build
 ```
 
 Flash layout (`firmware/build/flash_args`): `0x0` `bootloader.bin`, `0x8000` `partition-table.bin`, `0xf000` `ota_data_initial.bin`, `0x20000` `noscatter_fw.bin` (8 MB DIO 80 MHz flash, dual-OTA `partitions.csv`).
+
+---
+
+## v1.0.1 — SenseCAP Watcher `ota_2` Trial-Slot Port (Indoor Lab)
+
+Added dual-board `SDR_BOARD=sensecap-watcher` support (`watcher_trial.{h,c}`, `watcher_trial_model.h`, `partitions_sensecap_watcher_ota2.csv`, `sdkconfig.sensecap-watcher`) with fail-closed `ota_2` auto-return (`PIRANESI_TRIAL_SLOT_AUTO_RETURN_V2`), zero `nvs_flash_erase`, and PSRAM JSON archiving (`36,864 B` buffer). Build with:
+
+```sh
+cd firmware && idf.py -B build-watcher -DSDR_BOARD=sensecap-watcher set-target esp32s3 build
+```
+
+Live indoor lab (USB-cabled SenseCAP Watcher) capture via `watcher-vui 2.11.29` (`seq=53`, `182.6 s`, `cb_tripped=false`, auto-returned to `ota_1`, archived at `data/noscatter_v1.0.1_watcher_zlab.json`, `10,593 B` on SD, SHA-256 `945cc472cf5669fa045b3c3166b3958fb0143b204c4aef858b412fa7e5e770fa`):
+
+| Carrier (MHz) | PCI / PRB | Duplex | Valid / 1024 | SINR (dB) | `p_mdl` / Floor (dB) | Min Sep (ns) | `τ_rms` (ns) | Cross-Port SNR (dB) | Tracks |
+|---:|---|---|---:|---:|---|---:|---:|---:|---:|
+| 2120.0 | 156 / 100 | FDD | 479 (46.78%) | 10.60 | 3 / -45.38 | 50.61 | 34.87 | 24.46 (`0.781 Hz` @ `130.21 ns`) | 2 |
+| 1937.5 | 156 / 75 | FDD | 511 (49.90%) | 13.84 | 4 / -49.13 | 61.32 | 42.25 | 30.28 (`0.488 Hz` @ `390.62 ns`) | 2 |
+| 2605.0 | 156 / 100 | TDD | 311 (30.37%) | 11.47 | 4 / -41.70 | 30.49 | 112.35 | 36.19 (`-0.488 Hz` @ `217.01 ns`) | 1 |
+| 2650.0 | 156 / 100 | FDD | 333 (32.52%) | 11.29 | 3 / -41.82 | 16.81 | 33.20 | 34.67 (`0.586 Hz` @ `217.01 ns`) | 1 |
+
+`noscatter-watcher-ota2-v1.0.1.bin`: `458,816 B`, SHA-256 `f2e418d1d7cb3281d6a63a0259631c2d7058177c950d63991365b68969a02e24`, `no_tx.cmake` PASS.

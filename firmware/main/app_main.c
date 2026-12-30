@@ -14,12 +14,14 @@
 #include "noscatter.h"
 #include "nvs_flash.h"
 #include "sdr_os.h"
+#include "watcher_trial.h"
 
 #define NS_FRAME_CYC     2400000ULL
 #define NS_SPAN_LEAD_US  50U
 #define NS_BURST_LEAD_US 22U
 #define NS_WAIT_US       6000U
 #define NS_JSON_SZ       8192U
+#define NS_FULL_JSON_SZ  36864U
 
 static const uint32_t g_bands[4] = { 2120000U, 1937500U, 2605000U, 2650000U };
 
@@ -28,7 +30,19 @@ typedef struct {
 	uint32_t       *span_words;
 	int16_t        *span_iq40;
 	char           *json;
+	char           *full_json;
+	size_t          full_pos;
 } app_ctx_t;
+
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+static void jcat(app_ctx_t *ctx, const char *s)
+{
+	if (!ctx || !ctx->full_json || !s || ctx->full_pos + 1U >= NS_FULL_JSON_SZ) return;
+	const size_t rem = NS_FULL_JSON_SZ - ctx->full_pos;
+	const int w = snprintf(ctx->full_json + ctx->full_pos, rem, "%s", s);
+	if (w > 0) ctx->full_pos += ((size_t)w < rem) ? (size_t)w : (rem - 1U);
+}
+#endif
 
 static void *psram_calloc(size_t n, size_t sz)
 {
@@ -197,7 +211,7 @@ static bool prelock_band(app_ctx_t *ctx, uint32_t f_khz, const novsa_cell_t *cel
 	return false;
 }
 
-static bool run_band(app_ctx_t *ctx, uint32_t f_khz)
+static bool run_band(app_ctx_t *ctx, uint32_t f_khz, int out_cnt)
 {
 	novsa_cell_t cell; uint64_t sf0_cyc = 0ULL; int32_t ppb = 0;
 	if (!lock_lte(ctx, f_khz, &cell, &sf0_cyc, &ppb)) return false;
@@ -277,19 +291,36 @@ static bool run_band(app_ctx_t *ctx, uint32_t f_khz)
 			   (double)res.dsp_ms_max, (double)al_ms, (double)sr_ms, (double)dd_ms);
 	if (noscatter_format_band_json(&res, ctx->json, (int)NS_JSON_SZ) >= 0) {
 		sdr_console_printf("NOSCATTER_BAND_JSON=%s\n", ctx->json);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		if (out_cnt > 0) jcat(ctx, ",");
+		jcat(ctx, ctx->json);
+#else
+		(void)out_cnt;
+#endif
+	} else {
+		(void)out_cnt;
 	}
 	return true;
 }
 
 void app_main(void)
 {
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	wt_ctx_t trial;
+	if (!watcher_trial_preflight(&trial)) return;
+#else
 	const esp_err_t ne = nvs_flash_init();
 	if (ne == ESP_ERR_NVS_NO_FREE_PAGES || ne == ESP_ERR_NVS_NEW_VERSION_FOUND) {
 		(void)nvs_flash_erase(); (void)nvs_flash_init();
 	}
+#endif
 	sdr_os_init();
 	if (esp_sdr_init() != 0) {
 		sdr_console_printf("[NOSCATTER] esp_sdr_init failed\n");
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		watcher_trial_finish(&trial, "noscatter_fw", "noscatter", NULL,
+				     "{\"app\":\"noscatter_fw\",\"v\":\"" NOSCATTER_VERSION "\",\"ok\":false,\"reason\":\"sdr_init\"}");
+#endif
 		return;
 	}
 	app_ctx_t ctx = { 0 };
@@ -297,17 +328,44 @@ void app_main(void)
 	ctx.span_words = (uint32_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX, sizeof(uint32_t));
 	ctx.span_iq40 = (int16_t *)psram_calloc(ESP_SDR_RX_SPAN_MAX * 2U, sizeof(int16_t));
 	ctx.json = (char *)psram_calloc(NS_JSON_SZ, sizeof(char));
-	if (!ctx.ws || !ctx.span_words || !ctx.span_iq40 || !ctx.json) {
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	ctx.full_json = (char *)psram_calloc(NS_FULL_JSON_SZ, sizeof(char));
+#endif
+	if (!ctx.ws || !ctx.span_words || !ctx.span_iq40 || !ctx.json
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	    || !ctx.full_json
+#endif
+	) {
 		sdr_console_printf("[NOSCATTER] OOM\n");
+		free(ctx.ws); free(ctx.span_words); free(ctx.span_iq40); free(ctx.json); free(ctx.full_json);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		watcher_trial_finish(&trial, "noscatter_fw", "noscatter", NULL,
+				     "{\"app\":\"noscatter_fw\",\"v\":\"" NOSCATTER_VERSION "\",\"ok\":false,\"reason\":\"oom\"}");
+#endif
 		return;
 	}
 	noscatter_ws_init(ctx.ws);
 	sdr_console_printf("[NOSCATTER] v%s receive-only 100 Hz 1024-frame sounder/tomograph ready\n",
 			   NOSCATTER_VERSION);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	jcat(&ctx, "{\"v\":\"" NOSCATTER_VERSION "\",\"app\":\"noscatter_fw\",\"bands\":[");
+#endif
+	int bands_ok = 0;
 	for (int i = 0; i < 4; i++) {
-		(void)run_band(&ctx, g_bands[i]);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+		if (watcher_trial_deadline_reached(&trial)) break;
+#endif
+		if (run_band(&ctx, g_bands[i], bands_ok)) bands_ok++;
 		vTaskDelay(pdMS_TO_TICKS(50));
 	}
 	sdr_console_printf("[NOSCATTER] DONE\n");
-	free(ctx.ws); free(ctx.span_words); free(ctx.span_iq40); free(ctx.json);
+#if defined(SDR_BOARD_WATCHER) && SDR_BOARD_WATCHER
+	jcat(&ctx, "]}\n");
+	char sum[256];
+	(void)snprintf(sum, sizeof(sum),
+		       "{\"app\":\"noscatter_fw\",\"v\":\"" NOSCATTER_VERSION "\",\"seq\":%lu,\"ok\":true,\"bands_ok\":%d,\"reason\":\"done\"}",
+		       (unsigned long)trial.seq, bands_ok);
+	watcher_trial_finish(&trial, "noscatter_fw", "noscatter", ctx.full_json, sum);
+#endif
+	free(ctx.ws); free(ctx.span_words); free(ctx.span_iq40); free(ctx.json); free(ctx.full_json);
 }
